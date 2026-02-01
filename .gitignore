@@ -1,0 +1,29 @@
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# virtualenv
+smart_venv/
+venv/
+.env/
+
+# audio/video outputs
+*.wav
+*.mp4
+*.jpg
+*.png
+
+# frames & temp folders
+frames/
+frames_*/
+current/
+old/
+new/
+
+# logs
+*.log
+
+# backups
+*_bkp*
