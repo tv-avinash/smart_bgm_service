@@ -17,7 +17,8 @@ import subprocess
 import torch
 import torchaudio
 import numpy as np
-
+import time
+import math
 from pydub import AudioSegment
 from faster_whisper import WhisperModel
 from audiocraft.models import MusicGen
@@ -53,7 +54,7 @@ device = "cuda" if torch.cuda.is_available() else "cpu"
 print("🚀 Device:", device)
 
 WHISPER = WhisperModel("medium", device=device)
-MUSIC_MODEL = MusicGen.get_pretrained("facebook/musicgen-large")
+MUSIC_MODEL = MusicGen.get_pretrained("facebook/musicgen-medium")
 
 # Silero VAD (speech detection only — NOT whisper)
 vad_model, utils = torch.hub.load('snakers4/silero-vad', 'silero_vad')
@@ -227,6 +228,7 @@ def build_prompt(audio_type, transcript, energy,scene):
 # STEP 6 — GENERATE FULL LENGTH MUSIC
 # =========================================================
 
+
 def generate_music(prompt, total_sec):
 
     MUSIC_MODEL.set_generation_params(duration=20)
@@ -234,17 +236,46 @@ def generate_music(prompt, total_sec):
     final = None
     target_ms = int(total_sec*1000)
 
+    print("\n🎼 ===== MUSIC GENERATION START =====")
+
     while final is None or len(final) < target_ms:
 
-        wav = MUSIC_MODEL.generate([prompt])
+        loop_start = time.time()
+
+        # ---------------- generate ----------------
+        t = time.time()
+        with torch.no_grad():
+            wav = MUSIC_MODEL.generate([prompt])
+        print(f"⏱ generate(): {time.time()-t:.2f}s")
+
+        # ---------------- save ----------------
+        t = time.time()
         torchaudio.save("tmp.wav", wav[0].cpu(), SR)
+        print(f"⏱ save tmp.wav: {time.time()-t:.3f}s")
 
+        # ---------------- load ----------------
+        t = time.time()
         seg = AudioSegment.from_wav("tmp.wav")
+        print(f"⏱ load wav: {time.time()-t:.3f}s")
+
+        # ---------------- delete ----------------
+        t = time.time()
         os.remove("tmp.wav")
+        print(f"⏱ remove tmp: {time.time()-t:.3f}s")
 
+        # ---------------- append ----------------
+        t = time.time()
         final = seg if final is None else final.append(seg, crossfade=1000)
+        print(f"⏱ append: {time.time()-t:.3f}s")
 
+        print(f"⏱ loop total: {time.time()-loop_start:.2f}s\n")
+
+    print("🎯 exporting final BGM...")
+    t = time.time()
     final.export(BGM_WAV,"wav")
+    print(f"⏱ export final: {time.time()-t:.2f}s")
+
+    print("🎼 ===== MUSIC GENERATION END =====\n")
 
 
 # =========================================================
@@ -361,7 +392,7 @@ def merge():
         "-map","0:v",
         "-map","1:a",
         "-c:v","copy",
-        "-c:a","aac",
+        "-c:a","aac","-preset","ultrafast", 
         "-b:a","192k",
         TEMP_MP4
     ])

@@ -21,7 +21,7 @@ import numpy as np
 from pydub import AudioSegment
 from faster_whisper import WhisperModel
 from audiocraft.models import MusicGen
-
+from scene_analyzer import detect_scene
 # =========================================================
 # CONFIG
 # =========================================================
@@ -84,13 +84,42 @@ def mean_db(path):
             return float(line.split(":")[1].replace(" dB",""))
 
     return -40
+# ===================== NEW (ONLY ADDITION) =====================
+def has_audio_stream(path):
+    r = subprocess.run(
+        ["ffprobe","-v","error","-select_streams","a",
+         "-show_entries","stream=index",
+         "-of","csv=p=0",path],
+        capture_output=True,text=True)
+    return bool(r.stdout.strip())
+# ===============================================================
+# =========================================================
+# STEP 4A — FRAME EXTRACTION FOR CV
+# =========================================================
+def extract_frames():
+    os.makedirs("frames", exist_ok=True)
+
+    run([
+        FFMPEG,
+        "-y",
+        "-i", VIDEO_IN,
+        "-vf", "fps=0.33",   # 1 frame every 3 sec
+        "frames/frame_%03d.jpg"
+    ])
 
 
 # =========================================================
 # STEP 1 — EXTRACT AUDIO
 # =========================================================
 
+#def extract_audio():
+#    run([FFMPEG,"-y","-i",VIDEO_IN,"-vn","-ac","1","-ar","16000",VOICE_WAV])
 def extract_audio():
+
+    if not has_audio_stream(VIDEO_IN):
+        print("🔇 no audio stream detected → silent video")
+        return
+
     run([FFMPEG,"-y","-i",VIDEO_IN,"-vn","-ac","1","-ar","16000",VOICE_WAV])
 
 
@@ -99,6 +128,8 @@ def extract_audio():
 # =========================================================
 
 def detect_audio_type():
+    if not os.path.exists(VOICE_WAV):
+        return "silent"
 
     wav = read_audio(VOICE_WAV, sampling_rate=16000)
     speech = get_speech_timestamps(wav, vad_model, sampling_rate=16000)
@@ -156,7 +187,7 @@ def analyze_video_energy():
 # STEP 5 — PROMPT BUILDER
 # =========================================================
 
-def build_prompt(audio_type, transcript, energy):
+def build_prompt(audio_type, transcript, energy,scene):
 
     p = "Professional cinematic background score. Real instruments."
 
@@ -175,6 +206,11 @@ def build_prompt(audio_type, transcript, energy):
         p += " Warm ambient."
     else:
         p += " Energetic modern percussion."
+
+    # NEW — scene context from CV
+    if scene:
+        p += " Scene: " + scene + "."
+
 
     if transcript:
         p += " Context: " + transcript[:200]
@@ -217,30 +253,50 @@ def generate_music(prompt, total_sec):
 
 def mix(audio_type, gain_db):
 
+    bgm = AudioSegment.from_wav(BGM_WAV).set_frame_rate(SR).set_channels(2)
+
+    # ================= SAFE SILENT HANDLING =================
+    if audio_type == "silent" or not os.path.exists(VOICE_WAV):
+        print("🔇 silent mix → bgm only")
+        out = bgm.apply_gain(TARGET_MASTER - bgm.dBFS)
+        out.export(MIX_WAV, "wav")
+        return
+    # =======================================================
+
     voice = AudioSegment.from_wav(VOICE_WAV).set_frame_rate(SR).set_channels(2)
-    bgm   = AudioSegment.from_wav(BGM_WAV).set_frame_rate(SR).set_channels(2)
 
     voice_db = voice.dBFS
     bgm_db   = bgm.dBFS
 
     print(f"🎤 voice:{voice_db:.2f}  🎵 bgm:{bgm_db:.2f}")
 
+    # ================= FIXED PROFESSIONAL DUCKING =================
     if audio_type == "speech":
 
-        target = voice_db - VOICE_PRIORITY_DB
-        diff = target - bgm_db
+       # desired duck
+       target = voice_db - VOICE_PRIORITY_DB
 
-        bgm = bgm.apply_gain(diff + gain_db)
+       # 🔥 NEW — clamp so bgm never becomes too quiet
+       MIN_BGM_DB = -32   # floor so music still audible
 
-        print(f"🔽 ducking music by {diff:.2f} dB")
+       target = max(target, MIN_BGM_DB)
+
+       diff = target - bgm_db
+
+       bgm = bgm.apply_gain(diff + gain_db)
+
+       print(f"🔽 bgm set to {target:.2f} dB  (gain {diff:.2f})")
 
     else:
-        bgm = bgm - 6 + gain_db
+        AMBIENT_BOOST = +4
+        bgm = bgm + AMBIENT_BOOST + gain_db
+    # ============================================================
 
     out = voice.overlay(bgm)
+
     out = out.apply_gain(TARGET_MASTER - out.dBFS)
 
-    out.export(MIX_WAV,"wav")
+    out.export(MIX_WAV, "wav")
 
 
 # =========================================================
@@ -259,6 +315,21 @@ def quality_loop(audio_type):
 
         mix_db = mean_db(MIX_WAV)
 
+        ok_master = -16 < mix_db < -12
+
+        # ================= SAFE SILENT HANDLING =================
+        # no voice file OR silent → only check loudness
+        if audio_type == "silent" or not os.path.exists(VOICE_WAV):
+            print(f"🔊 mix:{mix_db:.2f} (silent mode)")
+
+            if ok_master:
+                print("✅ mix accepted")
+                return
+
+            gain -= 2
+            continue
+        # =======================================================
+
         voice_db = AudioSegment.from_wav(VOICE_WAV).dBFS
         bgm_db   = AudioSegment.from_wav(BGM_WAV).dBFS
 
@@ -266,8 +337,7 @@ def quality_loop(audio_type):
 
         print(f"🔊 mix:{mix_db:.2f} diff:{diff:.2f}")
 
-        ok_master = -16 < mix_db < -12
-        ok_speech = (audio_type != "speech") or (diff >= 10)
+        ok_speech = diff >= 10
 
         if ok_master and ok_speech:
             print("✅ mix accepted")
@@ -310,17 +380,21 @@ def process():
     audio_type = detect_audio_type()
 
     transcript = transcript_if_needed(audio_type)
-
+    # ================= NEW CV STEP =================
+    extract_frames()              # ← Step 3 runs HERE automatically
+    scene = detect_scene()
+    print("🖼 detected scene:", scene)
+    # ==============================================
     energy = analyze_video_energy()
 
-    prompt = build_prompt(audio_type, transcript, energy)
+    prompt = build_prompt(audio_type, transcript, energy,scene)
 
     generate_music(prompt, duration(VIDEO_IN)+1)
 
     quality_loop(audio_type)
 
     merge()
-
+    shutil.rmtree("frames", ignore_errors=True)  # cleanu
     print("🎉 DONE →", VIDEO_OUT)
 
 
